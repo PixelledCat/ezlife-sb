@@ -48,6 +48,11 @@ cryptowebhookurl =               ; webhook for LTC transaction updates
 
 [Misc]
 webhookurl =
+
+[AI]
+provider = groq                  ; groq or openrouter
+api_key =                        ; API key for the selected provider
+model =                          ; optional; defaults to llama-3.3-70b-versatile / openrouter/auto
 ```
 
 | Key | Description |
@@ -59,6 +64,9 @@ webhookurl =
 | `deletemsgwebhookurl` | Webhook that receives deleted messages |
 | `sniperwebhookurl` | Webhook that receives nitro sniper hits |
 | `cryptowebhookurl` | Webhook that receives LTC transaction updates |
+| `provider` | `groq` or `openrouter` for the AI assistant |
+| `api_key` | API key for the selected provider (falls back to `GROQ_API_KEY` / `OPENROUTER_API_KEY`) |
+| `model` | Optional model override; defaults to `llama-3.3-70b-versatile` (Groq) or `openrouter/auto` |
 
 ### 3. Optional configuration
 
@@ -103,6 +111,7 @@ These are created automatically as needed and persist your settings between runs
 | Module | Commands |
 | --- | --- |
 | AFK | `.afk [reason]`, `.unafk` |
+| AI | `.ai <message>` - web-enabled AI assistant (uses `web_search` and `fetch_url` tools) |
 | ARs | `.addar`, `.removear`, `.listar` |
 | Admin | `.kick`, `.ban`, `.softban`, `.unban`, `.mute`, `.nuke`, `.massban`, `.massunban`, `.forcenick`, `.stopforcenick`, `.savebans`, `.exportbans`, `.servername`, `.servericon` |
 | Automsg | `.startauto`, `.listauto`, `.stopauto`, `.deleteallauto` |

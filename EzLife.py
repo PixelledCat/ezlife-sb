@@ -52,10 +52,11 @@ from bs4 import BeautifulSoup
 from threading import Thread
 from tasksio import TaskPool
 from html import escape
+from urllib.parse import urlparse, parse_qs
 from colorama import Fore, Style
 def ensure_runtime_files():
     defaults = {
-        'config.ini': '[EzLife]\ntoken =\nuserid =\nprefix =!\n\n[DeleteMsgWebhook]\ndeleted_logs = False\ndeletemsgwebhookurl =\n\n[SniperWebhook]\nsniperwebhookurl =\n\n[CryptoWebhook]\ncryptowebhookurl =\n\n[Misc]\nwebhookurl =\n',
+        'config.ini': '[EzLife]\ntoken =\nuserid =\nprefix =!\n\n[DeleteMsgWebhook]\ndeleted_logs = False\ndeletemsgwebhookurl =\n\n[SniperWebhook]\nsniperwebhookurl =\n\n[CryptoWebhook]\ncryptowebhookurl =\n\n[Misc]\nwebhookurl =\n\n[AI]\nprovider = groq\napi_key =\nmodel =\n',
         'config.json': json.dumps({'enabled': False, 'ping_webhook_url': None}, indent=4) + '\n',
         'ltc.yaml': 'apikey: ""\naddress: ""\nsignatureid: ""\n',
         'crypto_addresses.json': json.dumps({}, indent=4) + '\n',
@@ -532,8 +533,14 @@ class Automsg(commands.Cog):
     def start_auto_messages(self):
         for message_id, data in self.auto_messages.items():
             self.auto_message_tasks[message_id] = self.bot.loop.create_task(self.send_auto_message(message_id, **data))
-    async def send_auto_message(self, message_id, channel_id, content, interval, repeat):
+    def humanize_delay(self, interval):
+        # Jitter scales with the interval: a few minutes -> a few seconds, a few hours -> a few minutes
+        jitter = interval * random.uniform(0.02, 0.08)
+        return min(max(jitter, 2), 900)
+    async def send_auto_message(self, message_id, channel_id, content, interval, repeat, humanize=False):
         while True:
+            if humanize:
+                await asyncio.sleep(self.humanize_delay(interval))
             channel = self.bot.get_channel(channel_id)
             if channel is not None:
                 await channel.send(content)
@@ -541,12 +548,15 @@ class Automsg(commands.Cog):
                 return
             else:
                 await asyncio.sleep(interval)
-    @commands.command(name='startauto', aliases=['am'], brief='Set auto message', usage='.startauto <time> <true/false> <mention.channel> <message>')
+    @commands.command(name='startauto', aliases=['am'], brief='Set auto message', usage='.startauto <time> <true/false> <mention.channel> [--humanize] <message>')
     @ezlife()
     async def startauto(self, ctx, interval: int, repeat: bool, channel: discord.TextChannel, *, content):
+        humanize = content.startswith('--humanize ')
+        if humanize:
+            content = content[len('--humanize '):]
         message_id = str(ctx.message.id)
         channel_id = channel.id
-        data = {'channel_id': channel_id, 'content': content, 'interval': interval, 'repeat': repeat}
+        data = {'channel_id': channel_id, 'content': content, 'interval': interval, 'repeat': repeat, 'humanize': humanize}
         self.auto_messages[message_id] = data
         self.auto_message_tasks[message_id] = self.bot.loop.create_task(self.send_auto_message(message_id, **data))
         self.save_auto_messages()
@@ -567,6 +577,7 @@ class Automsg(commands.Cog):
                 response += 'Repeat: Yes\n'
             else:
                 response += 'Repeat: No\n'
+            response += f"Humanize: {'Yes' if data.get('humanize') else 'No'}\n"
             response += '\n'
         await ctx.send(response, delete_after=30)
     @commands.command(name='stopauto', aliases=['sam', 'stopam'], brief='Stop auto message', usage='.stopauto <auto.message.id>')
@@ -2217,7 +2228,7 @@ class Crypto(commands.Cog):
     async def delete_message(self, message, delay=None):
         try:
             await message.delete(delay=delay)
-        except discord.Forbidden:
+        except (discord.Forbidden, discord.NotFound):
             return None
     def gett_ltc_price(self):
         url = 'https://api.coingecko.com/api/v3/simple/price?ids=litecoin&vs_currencies=usd'
@@ -2509,7 +2520,7 @@ class Crypto(commands.Cog):
         await self.delete_message(ctx.message)
         address = self.saved_addresses.get(coin)
         if not address:
-            await ctx.reply(f'- No saved {coin.upper()} address. Use .addaddress {coin} <address>', delete_after=10)
+            await ctx.send(f'- No saved {coin.upper()} address. Use .addaddress {coin} <address>', delete_after=10)
             return
         await ctx.send(f'**{coin.upper()}** ~ `{address}`')
     @commands.command(name='addaddress', aliases=['setaddress', 'saveaddress'], brief='Save a crypto address', usage='.addaddress <coin> <address>')
@@ -2842,7 +2853,180 @@ class Pings(commands.Cog):
                 await self.send_mention_notification(message.author, message.content, server_name, channel_name)
 def setup(bot):
     bot.add_cog(Pings(bot))
-cog_classes = [AFK, ARs, Admin, Automsg, Crypto, Dump, Fun, Info, Logs, Nsfw, Pings, RotateStatus, Snipe, Sniper, Utility, Vc, Vouch, Wizz]
+class AI(commands.Cog):
+    TOOLS = [
+        {
+            'type': 'function',
+            'function': {
+                'name': 'web_search',
+                'description': 'Search the web. Use for news, prices, releases, facts, or anything current or uncertain.',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'query': {'type': 'string', 'description': 'The search query'}
+                    },
+                    'required': ['query'],
+                },
+            },
+        },
+        {
+            'type': 'function',
+            'function': {
+                'name': 'fetch_url',
+                'description': 'Read the text content of a web page.',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'url': {'type': 'string', 'description': 'Full http(s) URL'}
+                    },
+                    'required': ['url'],
+                },
+            },
+        },
+    ]
+    SYSTEM_PROMPT = (
+        'You are a concise Discord assistant. Reply in 1-3 short sentences unless the user asks for detail. '
+        'Never roleplay, never use filler, and never introduce yourself. '
+        'Use web_search for current or factual questions and fetch_url to read a specific page. '
+        'Include source links when you use search results.'
+    )
+    def __init__(self, bot):
+        self.bot = bot
+        self.provider = config.get('AI', 'provider', fallback='groq').strip().lower()
+        self.api_key = config.get('AI', 'api_key', fallback='').strip()
+        if not self.api_key:
+            env_name = 'OPENROUTER_API_KEY' if self.provider == 'openrouter' else 'GROQ_API_KEY'
+            self.api_key = os.environ.get(env_name, '').strip()
+        if self.provider == 'openrouter':
+            self.base_url = 'https://openrouter.ai/api/v1'
+            default_model = 'openrouter/auto'
+        else:
+            self.provider = 'groq'
+            self.base_url = 'https://api.groq.com/openai/v1'
+            default_model = 'llama-3.3-70b-versatile'
+        self.model = config.get('AI', 'model', fallback='').strip() or default_model
+    async def _chat(self, messages):
+        headers = {'Authorization': f'Bearer {self.api_key}', 'Content-Type': 'application/json'}
+        if self.provider == 'openrouter':
+            headers['X-Title'] = 'EzLife'
+        payload = {
+            'model': self.model,
+            'messages': messages,
+            'temperature': 0.5,
+            'max_tokens': 400,
+            'tools': self.TOOLS,
+            'tool_choice': 'auto',
+        }
+        timeout = aiohttp.ClientTimeout(total=90)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(f'{self.base_url}/chat/completions', json=payload, headers=headers) as resp:
+                data = await resp.json(content_type=None)
+                if resp.status != 200:
+                    error = data.get('error') if isinstance(data, dict) else None
+                    message = error.get('message') if isinstance(error, dict) else None
+                    raise RuntimeError(message or f'API returned HTTP {resp.status}')
+                return data
+    async def _web_search(self, query):
+        if not query:
+            return 'Missing search query.'
+        headers = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'}
+        try:
+            timeout = aiohttp.ClientTimeout(total=20)
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get('https://html.duckduckgo.com/html/', params={'q': query}) as resp:
+                    if resp.status != 200:
+                        return f'Search failed (HTTP {resp.status}).'
+                    html = await resp.text()
+        except asyncio.TimeoutError:
+            return 'Search timed out.'
+        soup = BeautifulSoup(html, 'html.parser')
+        results = []
+        for item in soup.select('.result')[:5]:
+            link = item.select_one('.result__a')
+            if not link:
+                continue
+            href = link.get('href', '')
+            if href.startswith('//'):
+                href = 'https:' + href
+            elif href.startswith('/'):
+                href = 'https://duckduckgo.com' + href
+            if 'uddg=' in href:
+                href = parse_qs(urlparse(href).query).get('uddg', [href])[0]
+            snippet = item.select_one('.result__snippet')
+            results.append(
+                f'- {link.get_text(" ", strip=True)}\n  {href}\n  {snippet.get_text(" ", strip=True) if snippet else ""}'
+            )
+        return '\n'.join(results) if results else 'No results found.'
+    async def _fetch_url(self, url):
+        if not url.startswith(('http://', 'https://')):
+            return 'Invalid URL.'
+        headers = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'}
+        try:
+            timeout = aiohttp.ClientTimeout(total=20)
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get(url) as resp:
+                    if resp.status != 200:
+                        return f'Fetch failed (HTTP {resp.status}).'
+                    content_type = resp.headers.get('Content-Type', '')
+                    raw = await resp.content.read(500000)
+        except asyncio.TimeoutError:
+            return 'Fetch timed out.'
+        if 'html' not in content_type and 'text' not in content_type:
+            return 'Not a readable page.'
+        soup = BeautifulSoup(raw, 'html.parser')
+        for tag in soup(['script', 'style', 'noscript']):
+            tag.decompose()
+        text = ' '.join(soup.get_text(' ', strip=True).split())
+        return text[:4000] if text else 'Page has no readable text.'
+    async def _run_tool(self, name, arguments):
+        if isinstance(arguments, dict):
+            args = arguments
+        else:
+            try:
+                args = json.loads(arguments or '{}')
+            except json.JSONDecodeError:
+                return 'Invalid tool arguments.'
+        if name == 'web_search':
+            return await self._web_search(str(args.get('query', '')).strip())
+        if name == 'fetch_url':
+            return await self._fetch_url(str(args.get('url', '')).strip())
+        return f'Unknown tool: {name}'
+    @commands.command(name='ai', brief='Ask the AI assistant', usage='.ai <message>')
+    @ezlife()
+    async def ai(self, ctx, *, message):
+        if not self.api_key:
+            await ctx.send('No API key set. Add `api_key` under `[AI]` in config.ini.', delete_after=10)
+            return
+        await ctx.message.delete()
+        messages = [
+            {'role': 'system', 'content': self.SYSTEM_PROMPT},
+            {'role': 'user', 'content': message},
+        ]
+        reply = {'content': ''}
+        try:
+            async with ctx.typing():
+                for _ in range(4):
+                    data = await self._chat(messages)
+                    reply = data['choices'][0]['message']
+                    tool_calls = reply.get('tool_calls') or []
+                    assistant_message = {'role': 'assistant', 'content': reply.get('content')}
+                    if tool_calls:
+                        assistant_message['tool_calls'] = tool_calls
+                    messages.append(assistant_message)
+                    if not tool_calls:
+                        break
+                    for call in tool_calls:
+                        function = call.get('function') or {}
+                        result = await self._run_tool(function.get('name', ''), function.get('arguments'))
+                        messages.append({'role': 'tool', 'tool_call_id': call.get('id'), 'content': result})
+            answer = (reply.get('content') or '').strip() or 'No response.'
+            for chunk in [answer[i:i + 1900] for i in range(0, len(answer), 1900)]:
+                await ctx.send(chunk)
+        except Exception as e:
+            await ctx.send(f'AI error: {str(e)[:300]}', delete_after=10)
+def setup(bot):
+    bot.add_cog(AI(bot))
+cog_classes = [AFK, AI, ARs, Admin, Automsg, Crypto, Dump, Fun, Info, Logs, Nsfw, Pings, RotateStatus, Snipe, Sniper, Utility, Vc, Vouch, Wizz]
 for cog_class in cog_classes:
     cog = cog_class(bot)
     bot.add_cog(cog)
