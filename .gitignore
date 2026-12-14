@@ -1,0 +1,11 @@
+# Secrets created at runtime by the bot
+config.ini
+config.json
+ltc.yaml
+crypto_addresses.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
